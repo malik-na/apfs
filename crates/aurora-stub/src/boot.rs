@@ -58,6 +58,7 @@ pub struct Enrolled {
     pub description: String,
     pub payload_sha256: [u8; 32],
     pub payload_len: usize,
+    pub uncompressed_len: Option<u64>,
 }
 
 pub fn has_enrolled(stub: &Stub) -> Result<bool> {
@@ -105,6 +106,7 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         description: String::from_utf8_lossy(img.im4p.description).into_owned(),
         payload_sha256: sha256(img.im4p.payload),
         payload_len: img.im4p.payload.len(),
+        uncompressed_len: img.im4p.compression.map(|c| c.uncompressed_size),
     }))
 }
 
@@ -145,6 +147,13 @@ pub fn enrolled_raw(stub: &Stub) -> Result<Option<(String, Vec<u8>)>> {
 }
 
 impl Enrolled {
+    /// Logical Stage 1 length (uncompressed size when compressed, raw payload length otherwise).
+    pub fn effective_payload_len(&self) -> u64 {
+        self.uncompressed_len
+            .filter(|&n| n > 0)
+            .unwrap_or(self.payload_len as u64)
+    }
+
     /// The object is bound to its own manifest and named by it.
     pub fn consistent(&self) -> Result<bool> {
         let m = Manifest::parse(&self.manifest)?;

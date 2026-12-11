@@ -332,7 +332,12 @@ fn upgrade(s: &mut Session, args: &Args) -> Result<()> {
             plan.restore_path
         );
     }
-    check_fuos_alignment(enrolled.payload_len, &plan.release.version, &enrolled.coih)?;
+    check_fuos_alignment(
+        enrolled.payload_len,
+        enrolled.uncompressed_len,
+        &plan.release.version,
+        &enrolled.coih,
+    )?;
 
     let apticket_override = match &args.apticket {
         Some(p) => Some(fs::read(p)?),
@@ -388,7 +393,9 @@ fn upgrade(s: &mut Session, args: &Args) -> Result<()> {
     } else {
         format!("global (apticket.{}.im4m, offline)", plan.release.device_class)
     };
-    let kc_aligned = enrolled.payload_len.is_multiple_of(16384);
+    let kc_aligned = enrolled
+        .effective_payload_len()
+        .is_multiple_of(crate::m1n1::PAGE as u64);
 
     println!("\n=== aurora-stub update-inplace plan ===");
     println!(
@@ -398,11 +405,18 @@ fn upgrade(s: &mut Session, args: &Args) -> Result<()> {
     println!("  nsih:    {} -> {}", short(&old_active), short(&pb.nsih));
     println!("  coih:    {} (preserved verbatim)", short(&enrolled.coih));
     println!("  ticket:  {ticket_label}");
-    println!(
-        "  kc:      {} bytes (16 KiB aligned: {})",
-        enrolled.payload_len,
-        if kc_aligned { "yes" } else { "no" }
-    );
+    match enrolled.uncompressed_len.filter(|&n| n > 0) {
+        Some(u) => println!(
+            "  kc:      {u} bytes uncompressed ({} bytes compressed, 16 KiB aligned: {})",
+            enrolled.payload_len,
+            if kc_aligned { "yes" } else { "no" }
+        ),
+        None => println!(
+            "  kc:      {} bytes (16 KiB aligned: {})",
+            enrolled.payload_len,
+            if kc_aligned { "yes" } else { "no" }
+        ),
+    }
     println!("  mode:    zero-1TR (SEP 0x53 + 0x4F, SystemVersion stays visible)");
 
     if !s.commit {
@@ -1107,15 +1121,28 @@ fn rollback(s: &mut Session, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn check_fuos_alignment(payload_len: usize, target_version: &str, coih: &str) -> Result<()> {
+fn check_fuos_alignment(
+    payload_len: usize,
+    uncompressed_len: Option<u64>,
+    target_version: &str,
+    coih: &str,
+) -> Result<()> {
     let major = firmware::version_parts_or_zero(target_version)
         .first()
         .copied()
         .unwrap_or(0);
-    if major >= 26 && !payload_len.is_multiple_of(crate::m1n1::PAGE) {
-        let rem = payload_len % crate::m1n1::PAGE;
+    let effective_len = uncompressed_len
+        .filter(|&n| n > 0)
+        .unwrap_or(payload_len as u64);
+    let page = crate::m1n1::PAGE as u64;
+    if major >= 26 && !effective_len.is_multiple_of(page) {
+        let rem = effective_len % page;
+        let size_desc = match uncompressed_len.filter(|&n| n > 0) {
+            Some(u) => format!("{u} bytes uncompressed ({payload_len} bytes compressed), rem {rem}"),
+            None => format!("{payload_len} bytes, rem {rem}"),
+        };
         refuse!(
-            "enrolled Stage 1 fuos ({}, {payload_len} bytes, rem {rem}) is not 16 KiB aligned; target firmware {target_version} refuses non-16 KiB-aligned custom boot objects. Run a one-time 1TR `kmutil configure-boot --raw` enrollment of a 16 KiB-aligned Stage 1 before zero-1TR in-place upgrade to {target_version}",
+            "enrolled Stage 1 fuos ({}, {size_desc}) is not 16 KiB aligned; target firmware {target_version} refuses non-16 KiB-aligned custom boot objects. Run a one-time 1TR `kmutil configure-boot` enrollment of a 16 KiB-aligned Stage 1 before zero-1TR in-place upgrade to {target_version}",
             short(coih)
         );
     }
@@ -1766,19 +1793,26 @@ mod tests {
 
     #[test]
     fn check_fuos_alignment_refuses_unaligned_for_mboot_26_plus() {
-        let err = check_fuos_alignment(1_163_400, "27.2", &"AA11BB22".repeat(12)).unwrap_err();
+        let err = check_fuos_alignment(1_163_400, None, "27.2", &"AA11BB22".repeat(12)).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not 16 KiB aligned"), "{msg}");
         assert!(msg.contains("1163400 bytes"), "{msg}");
-        assert!(msg.contains("kmutil configure-boot --raw"), "{msg}");
-        assert!(check_fuos_alignment(1_163_400, "26.2", &"AA11BB22".repeat(12)).is_err());
+        assert!(msg.contains("kmutil configure-boot"), "{msg}");
+        assert!(check_fuos_alignment(1_163_400, None, "26.2", &"AA11BB22".repeat(12)).is_err());
+
+        let comp_err = check_fuos_alignment(702_738, Some(1_163_400), "27.2", &"AA11BB22".repeat(12))
+            .unwrap_err()
+            .to_string();
+        assert!(comp_err.contains("1163400 bytes uncompressed (702738 bytes compressed)"), "{comp_err}");
     }
 
     #[test]
     fn check_fuos_alignment_allows_aligned_and_pre_26() {
-        check_fuos_alignment(1_474_560, "27.2", &"CC33DD44".repeat(12))
-            .expect("16 KiB aligned Stage 1 is accepted for 27.2");
-        check_fuos_alignment(1_163_400, "14.8.3", &"AA11BB22".repeat(12))
+        check_fuos_alignment(1_474_560, None, "27.2", &"CC33DD44".repeat(12))
+            .expect("16 KiB aligned raw Stage 1 is accepted for 27.2");
+        check_fuos_alignment(702_738, Some(153_190_400), "27.2", &"CC33DD44".repeat(12))
+            .expect("compressed Stage 1 with 16 KiB aligned uncompressed size is accepted for 27.2");
+        check_fuos_alignment(1_163_400, None, "14.8.3", &"AA11BB22".repeat(12))
             .expect("pre-26 iBoot does not require 16 KiB fuos alignment");
     }
 }
