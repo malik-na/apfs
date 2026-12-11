@@ -60,9 +60,6 @@ pub struct Enrolled {
     pub payload_len: usize,
 }
 
-/// The enrolled object in Preboot's active boot directory, if there is one.
-/// Whether the active boot directory holds a custom (Stage 1) object, from
-/// the directory listing alone: the object itself is not read.
 pub fn has_enrolled(stub: &Stub) -> Result<bool> {
     let Some(active) = active(stub, Role::Preboot)? else {
         return Ok(false);
@@ -111,6 +108,42 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
     }))
 }
 
+/// Raw filename and bytes of the enrolled Stage 1 object (`kernelcache.custom.<coih>`)
+/// in Preboot's active boot directory, verified against its embedded manifest.
+pub fn enrolled_raw(stub: &Stub) -> Result<Option<(String, Vec<u8>)>> {
+    let Some(active) = active(stub, Role::Preboot)? else {
+        return Ok(None);
+    };
+    let vol = stub.volume(Role::Preboot)?;
+    let caches = format!("{}/boot/{active}/{KERNELCACHES}", stub.vgid_text());
+    let Some(dir) = stub::find(&vol, &caches)? else {
+        return Ok(None);
+    };
+    let customs: Vec<_> = stub::list(&vol, &dir)?
+        .into_iter()
+        .filter(|(name, n)| name.starts_with(CUSTOM) && n.kind == Kind::File)
+        .collect();
+    let [(name, node)] = customs.as_slice() else {
+        if customs.is_empty() {
+            return Ok(None);
+        }
+        refuse!("{} enrolled objects in {caches}", customs.len());
+    };
+    let bytes = stub::read(&vol, node, OBJECT_LIMIT)?;
+    let img = Img4::parse(&bytes)?;
+    if &img.im4p.kind != b"fuos" {
+        refuse!("{name} is not a fuOS object");
+    }
+    let coih = &name[CUSTOM.len()..];
+    let manifest = Manifest::parse(img.im4m)?;
+    if manifest.digest("fuos") != Some(&sha384(img.im4p.raw)[..])
+        || hex_upper(&sha384(img.im4m)) != coih
+    {
+        refuse!("{name} does not match its own manifest");
+    }
+    Ok(Some((name.clone(), bytes)))
+}
+
 impl Enrolled {
     /// The object is bound to its own manifest and named by it.
     pub fn consistent(&self) -> Result<bool> {
@@ -134,11 +167,9 @@ pub struct DirCheck {
     pub mismatched: Vec<String>,
 }
 
-fn selected_identity(stub: &Stub) -> Option<crate::plist::Value> {
-    let restore_path = crate::firmware::configured_restore_path(stub).ok()?;
-    let manifest_path = format!("{}/{restore_path}/BuildManifest.plist", stub.vgid_text());
+fn load_single_identity(stub: &Stub, manifest_path: &str) -> Option<crate::plist::Value> {
     let bytes = stub
-        .read_optional(Role::Preboot, &manifest_path, 16 << 20)
+        .read_optional(Role::Preboot, manifest_path, 16 << 20)
         .ok()??;
     let doc = crate::plist::parse(&bytes).ok()?;
     let ids = doc.get("BuildIdentities")?.as_array()?;
@@ -146,6 +177,11 @@ fn selected_identity(stub: &Stub) -> Option<crate::plist::Value> {
         [only] => Some(only.clone()),
         _ => None,
     }
+}
+
+fn selected_identity(stub: &Stub) -> Option<crate::plist::Value> {
+    let restore_path = crate::firmware::configured_restore_path(stub).ok()?;
+    load_single_identity(stub, &format!("{}/{restore_path}/BuildManifest.plist", stub.vgid_text()))
 }
 
 /// Check every Image4 object in a boot directory against its ticket, resolving
@@ -163,8 +199,6 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
     check_dir_with_layout(stub, role, name, &layout)
 }
 
-/// Check every Image4 object (and count every unstitched `ManifestRule == 0`
-/// BootObject) in a boot directory using an explicit resolved `BootLayout`.
 pub(crate) fn check_dir_with_layout(
     stub: &Stub,
     role: Role,
@@ -231,9 +265,84 @@ pub struct Policies {
     pub fuos: Option<(String, Vec<u8>)>,
 }
 
-/// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, which is opened read only. Returns `Ok(None)` if `vgid/LocalPolicy`
-/// does not exist yet (e.g., on a newly created stub awaiting 1TR).
+/// Resolve the active LocalPolicy nonce hash (`BlessedLocal`, upper-case hex)
+/// from SEP `0x0E`.
+pub fn blessed_local_lpnh<T: crate::bootpolicy::Transport>(sep: &mut T) -> Result<String> {
+    let rep = sep.exchange(&crate::bootpolicy::read(crate::bootpolicy::Read::BlessedLocal))?;
+    let r = crate::bootpolicy::parse_reply(&rep)?;
+    if r.result != 0 {
+        refuse!("the enclave answered result {:#x} for BlessedLocal", r.result);
+    }
+    let dig: &[u8] = r
+        .body
+        .get(..48)
+        .ok_or_else(|| crate::Error::Verify("a nonce reply without its digest".into()))?;
+    Ok(hex_upper(dig))
+}
+
+fn policy_prefix(name: &str) -> Option<(&str, &str)> {
+    for suffix in [".recovery.img4", ".fuos.im4m", ".img4"] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return Some((stem, suffix));
+        }
+    }
+    None
+}
+
+fn parse_policy_generation(
+    vol: &Volume<'_>,
+    files: Vec<(String, stub::Node)>,
+) -> Result<Policies> {
+    let mut out = Policies {
+        boot: None,
+        recovery: None,
+        fuos: None,
+    };
+    for (name, file) in files {
+        let bytes = stub::read(vol, &file, 1 << 20)?;
+        if name.ends_with(".fuos.im4m") {
+            out.fuos = Some((name, bytes));
+        } else if name.ends_with(".recovery.img4") {
+            out.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+        } else if name.ends_with(".img4") {
+            out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+        }
+    }
+    Ok(out)
+}
+
+/// Read the policies of a specific LocalPolicy generation `lpnh` for volume
+/// group `vgid` from `path` (opened read only). Returns `Ok(None)` when
+/// `vgid/LocalPolicy` has no files matching `lpnh`.
+pub fn policies_for_generation(path: &Path, vgid: &str, lpnh: &str) -> Result<Option<Policies>> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy");
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        let Some(node) = stub::find(&vol, &dir)? else {
+            continue;
+        };
+        let files: Vec<_> = stub::list(&vol, &node)?
+            .into_iter()
+            .filter(|(name, file)| {
+                file.kind == Kind::File && policy_prefix(name).is_some_and(|(stem, _)| stem == lpnh)
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(parse_policy_generation(&vol, files)?));
+    }
+    Ok(None)
+}
+
+/// Read the active LocalPolicy generation for volume group `vgid` from the
+/// iSCPreboot container at `path`, which is opened read only. When multiple
+/// policy generations exist on disk, queries `/dev/sep-pnon` `BlessedLocal`
+/// (`0x0E`) so stale generations cannot shadow the live policy.
 pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
     let dev = stub::open_device(path, false)?;
     let cx = Arc::new(Container::open(dev)?);
@@ -245,27 +354,66 @@ pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
         let Some(node) = stub::find(&vol, &dir)? else {
             continue;
         };
-        let mut out = Policies {
-            boot: None,
-            recovery: None,
-            fuos: None,
-        };
+        let mut gens: std::collections::BTreeMap<String, Vec<(String, stub::Node)>> =
+            std::collections::BTreeMap::new();
         for (name, file) in stub::list(&vol, &node)? {
             if file.kind != Kind::File {
                 continue;
             }
-            let bytes = stub::read(&vol, &file, 1 << 20)?;
-            if name.ends_with(".fuos.im4m") {
-                out.fuos = Some((name, bytes));
-            } else if name.ends_with(".recovery.img4") {
-                out.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
-            } else if name.ends_with(".img4") {
-                out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            if let Some((stem, _)) = policy_prefix(&name) {
+                gens.entry(stem.to_string()).or_default().push((name, file));
             }
         }
-        return Ok(Some(out));
+        if gens.is_empty() {
+            return Ok(None);
+        }
+        if gens.len() == 1 {
+            let files = gens.into_values().next().unwrap();
+            return Ok(Some(parse_policy_generation(&vol, files)?));
+        }
+        let Ok(bl) = crate::sepdev::SepPnon::open().and_then(|mut sep| blessed_local_lpnh(&mut sep))
+        else {
+            refuse!(
+                "multiple LocalPolicy generations ({}) exist for {vgid} in {}; need /dev/sep-pnon to identify BlessedLocal",
+                gens.len(),
+                path.display()
+            );
+        };
+        let Some(files) = gens.remove(&bl) else {
+            return Ok(None);
+        };
+        return Ok(Some(parse_policy_generation(&vol, files)?));
     }
     Ok(None)
+}
+
+pub(crate) fn check_dir_for_prev_build(
+    stub: &Stub,
+    role: Role,
+    name: &str,
+    old_build: &str,
+) -> Result<DirCheck> {
+    let prev_identity = crate::firmware::configured_restore_path(stub)
+        .ok()
+        .and_then(|restore_path| {
+            load_single_identity(
+                stub,
+                &format!("{}/{restore_path}.prev-{old_build}/BuildManifest.plist", stub.vgid_text()),
+            )
+        });
+    let identity = prev_identity.or_else(|| selected_identity(stub));
+    let prev_bc = format!("{}.prev-{old_build}", crate::system::BOOTCACHES);
+    let bc_bytes = match stub.read_optional(Role::System, &prev_bc, 1 << 20)? {
+        Some(b) => Some(b),
+        None => stub.read_optional(Role::System, crate::system::BOOTCACHES, 1 << 20)?,
+    };
+    let layout = match bc_bytes {
+        Some(bytes) => {
+            crate::tss::boot_layout_for_identity(&bytes, identity.as_ref()).unwrap_or_default()
+        }
+        None => crate::tss::BootLayout::default(),
+    };
+    check_dir_with_layout(stub, role, name, &layout)
 }
 
 /// Read the policies for volume group `vgid` from the iSCPreboot container at

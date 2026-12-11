@@ -24,6 +24,7 @@ mod error;
 mod firmware;
 mod hash;
 mod image4;
+mod inplace;
 mod inspect;
 mod iscp;
 mod journal;
@@ -108,6 +109,18 @@ commands:
       --dry-run | --stage | --finalize
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
+  update-inplace    zero-1TR in-place OS firmware upgrade via SEP (0x53 + 0x4F)
+      --finalize               clean old boot generations and optionally replace BaseSystem
+      --rollback               restore previous boot generation and LocalPolicy
+      --force                  override booted-version or identical-nsih guards
+      --ipsw <file|https URL>  the full IPSW for this Mac (upgrade mode)
+      --apticket <file>        pre-fetched global IM4M override (default: offline IPSW global ticket)
+      --basesystem <dmg>       decrypted BaseSystem for --finalize
+      --owner-container <path> the macOS container (read only, required with --commit)
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: unique admin owner)
+      --uid <n>                session uid (default 501)
+      --password-fd <n>        read owner password from this descriptor
   rollback          undo every step of the update in progress
   sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
                     /chosen versions, NOR exposure) against a target macOS;
@@ -134,6 +147,9 @@ commands:
       --owner <uuid>           the owner (default: the only user macOS lists)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
+  policy-update     update an existing stub's LocalPolicy pair (0x53 + 0x4F)
+                    for a target OS firmware manifest; same flags as `policy`
+      --manifest <file>        target IM4M (offline global ticket required for Permissive Security)
   owner-sync        copy the Mac owner's user lists (AdminUserRecoveryInfo,
                     AllUsersInfo, CryptoUserInfo) from the macOS install's
                     Preboot var/db into the stub's, so bputil in the stub's 1TR
@@ -187,7 +203,9 @@ struct Args {
     ipsw: Option<String>,
     basesystem: Option<PathBuf>,
     mode: Option<firmware::Mode>,
+    rollback_mode: bool,
     phase: Option<String>,
+    manifest: Option<PathBuf>,
     owner_container: Option<PathBuf>,
     owner_mount: Option<PathBuf>,
     owner: Option<String>,
@@ -255,6 +273,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--uid",
             "--password-fd",
         ],
+        "policy-update" => &[
+            "--phase",
+            "--manifest",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
+            "--uid",
+            "--password-fd",
+        ],
         "owner-sync" => &["--owner-container", "--owner-mount", "--owner"],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
@@ -264,6 +291,19 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--dry-run",
             "--stage",
             "--finalize",
+        ],
+        "update-inplace" => &[
+            "--ipsw",
+            "--apticket",
+            "--basesystem",
+            "--finalize",
+            "--rollback",
+            "--force",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
+            "--uid",
+            "--password-fd",
         ],
         "-h" | "--help" | "help" => return Err(Error::Usage(USAGE.into())),
         other => return Err(usage(format!("unknown command {other:?}"))),
@@ -285,7 +325,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         }
         if matches!(
             flag.as_str(),
-            "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
+            "--commit"
+                | "--force"
+                | "--no-personalize"
+                | "--dry-run"
+                | "--stage"
+                | "--finalize"
+                | "--rollback"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -306,6 +352,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--no-personalize" => {
                     if std::mem::replace(&mut a.no_personalize, true) {
                         return Err(usage("--no-personalize given twice".into()));
+                    }
+                    continue;
+                }
+                "--rollback" => {
+                    if std::mem::replace(&mut a.rollback_mode, true) {
+                        return Err(usage("--rollback given twice".into()));
                     }
                     continue;
                 }
@@ -357,6 +409,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--ipsw" => a.ipsw.replace(value).map(drop),
             "--basesystem" => a.basesystem.replace(value.into()).map(drop),
             "--phase" => a.phase.replace(value).map(drop),
+            "--manifest" => a.manifest.replace(value.into()).map(drop),
             "--owner-container" => a.owner_container.replace(value.into()).map(drop),
             "--owner-mount" => a.owner_mount.replace(value.into()).map(drop),
             "--owner" => a.owner.replace(value).map(drop),
@@ -491,11 +544,15 @@ fn run(a: Args) -> Result<(), Error> {
         });
     }
     if a.command == "policy" {
-        return policy_command(a, device, container);
+        return policy_command(a, device, container, false);
+    }
+    if a.command == "policy-update" {
+        return policy_command(a, device, container, true);
     }
     let writes = match a.command.as_str() {
         "inspect" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
+        "update-inplace" => a.commit,
         _ => true,
     };
     if a.commit && !writes {
@@ -565,16 +622,45 @@ fn run(a: Args) -> Result<(), Error> {
                 },
             )
         }
+        "update-inplace" => {
+            let mode = match (a.mode, a.rollback_mode) {
+                (Some(firmware::Mode::Finalize), false) => inplace::Mode::Finalize,
+                (None, true) => inplace::Mode::Rollback,
+                (None, false) => inplace::Mode::Upgrade,
+                _ => return Err(usage("give at most one of --finalize or --rollback")),
+            };
+            inplace::run(
+                &mut s,
+                &inplace::Args {
+                    mode,
+                    ipsw: a.ipsw,
+                    apticket: a.apticket,
+                    basesystem: a.basesystem,
+                    force: a.force,
+                    owner_container: a.owner_container,
+                    owner_mount: a.owner_mount,
+                    owner: a.owner,
+                    uid: a.uid,
+                    password_fd: a.password_fd,
+                },
+            )
+        }
         _ => unreachable!("command checked by parse"),
     }
 }
 
-/// `policy`: the stub is only read; iSCPreboot is written from the write
-/// phase on, and the enclave's nonce state changes from the txn phase on.
-fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
+/// `policy` / `policy-update`: the stub is only read; iSCPreboot is written
+/// from the write phase on, and the enclave's nonce state changes from the txn
+/// phase on.
+fn policy_command(
+    a: Args,
+    device: PathBuf,
+    container: Option<[u8; 16]>,
+    update: bool,
+) -> Result<(), Error> {
     // Its messages leave the machine in reports: every diagnostic, from
     // setup to cleanup, without UUIDs or nonce digests.
-    policy_steps(a, device, container).map_err(|e| match e {
+    policy_steps(a, device, container, update).map_err(|e| match e {
         Error::Refused(m) => Error::Refused(policy::redact(&m)),
         Error::Verify(m) => Error::Verify(policy::redact(&m)),
         Error::Usage(m) => Error::Usage(policy::redact(&m)),
@@ -582,7 +668,12 @@ fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Resu
     })
 }
 
-fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
+fn policy_steps(
+    a: Args,
+    device: PathBuf,
+    container: Option<[u8; 16]>,
+    update: bool,
+) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     let phase = match a.phase.as_deref() {
         None => policy::Phase::Plan,
@@ -618,7 +709,13 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     }
     // The stub must not be newer than the Mac's system firmware: checked
     // before the enclave or iSCPreboot is touched.
-    let manifest = firmware::policy_preflight(&s.stub, &isc_path)?;
+    let manifest = if let Some(path) = &a.manifest {
+        let bytes = std::fs::read(path)?;
+        image4::Manifest::parse(&bytes)?;
+        bytes
+    } else {
+        firmware::policy_preflight(&s.stub, &isc_path)?
+    };
     // From here a run may owe cleanup (a reset, files to remove), so losing
     // stdout must not end it: SIGPIPE is ignored and progress is best effort.
     // SAFETY: setting a signal disposition; the call takes integers only.
@@ -650,25 +747,25 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     } else {
         (owner::SecretBytes::empty(), Vec::new(), Vec::new())
     };
-    let result = policy::run(
-        &mut sep,
-        &mut isc,
-        &policy::Inputs {
-            vgid: s.stub.vgid,
-            manifest: &manifest,
-            unlock: &unlock,
-            volume_key: &volume_key,
-            password: &password,
-            uid,
-        },
-        phase,
-        &mut |line| {
-            use std::io::Write;
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        },
-    );
+    let inp = policy::Inputs {
+        vgid: s.stub.vgid,
+        manifest: &manifest,
+        unlock: &unlock,
+        volume_key: &volume_key,
+        password: &password,
+        uid,
+    };
+    let mut log_fn = |line: &str| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    let result = if update {
+        policy::run_update(&mut sep, &mut isc, &inp, phase, &mut log_fn)
+    } else {
+        policy::run(&mut sep, &mut isc, &inp, phase, &mut log_fn)
+    };
     drop(password);
     result
 }

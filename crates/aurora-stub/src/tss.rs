@@ -87,6 +87,20 @@ pub struct PersonalizedBoot {
     pub(crate) layout: BootLayout,
 }
 
+/// Global-ticket boot directory payload produced offline by [`materialize_global`].
+///
+/// The private inner field prevents personalized (`ECID`-bound) tickets from
+/// reaching [`crate::inplace`] via the type system.
+pub struct GlobalBoot(PersonalizedBoot);
+
+impl std::ops::Deref for GlobalBoot {
+    type Target = PersonalizedBoot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl PersonalizedBoot {
     /// Filename Apple's Bootability uses inside `Preboot/<vgid>/Restore/`.
     pub fn restore_ticket_name(&self, device_class: &str) -> String {
@@ -115,17 +129,27 @@ impl PersonalizedBoot {
         self.boot_ops(vgid, true)
     }
 
-    fn boot_ops(&self, vgid: &str, with_recovery_basesystem_link: bool) -> Vec<Op> {
+    /// Operations that materialize `<vgid>/boot/<nsih>/...` plus any extra
+    /// relative files (for example `System/Library/Caches/com.apple.kernelcaches/kernelcache.custom.<coih>`)
+    /// without touching `<vgid>/boot/active`.
+    pub fn dir_ops(
+        &self,
+        vgid: &str,
+        boot_dir_exists: bool,
+        with_recovery_basesystem_link: bool,
+        extra_files: &[(&str, &[u8])],
+    ) -> Vec<Op> {
         let boot_root = format!("{vgid}/boot");
         let dir_root = format!("{boot_root}/{}", self.nsih);
-        let mut ops = vec![
-            Op::Mkdir {
+        let mut ops = Vec::new();
+        if !boot_dir_exists {
+            ops.push(Op::Mkdir {
                 path: boot_root.clone(),
-            },
-            Op::Mkdir {
-                path: dir_root.clone(),
-            },
-        ];
+            });
+        }
+        ops.push(Op::Mkdir {
+            path: dir_root.clone(),
+        });
         let mut dirs = BTreeSet::new();
         dirs.insert(vgid.to_lowercase());
         dirs.insert(boot_root.to_lowercase());
@@ -144,14 +168,16 @@ impl PersonalizedBoot {
             }
         };
 
-        let mut sorted: Vec<&(String, Vec<u8>)> = self.files.iter().collect();
+        let mut sorted: Vec<(&str, &[u8])> =
+            self.files.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        sorted.extend_from_slice(extra_files);
         sorted.sort_by_key(|a| a.0.to_lowercase());
         for (rel, bytes) in sorted {
             let full = format!("{dir_root}/{rel}");
             push_parents(&full, &mut ops);
             ops.push(Op::Write {
                 path: full,
-                content: Content::Bytes(bytes.clone()),
+                content: Content::Bytes(bytes.to_vec()),
                 mode: 0o644,
             });
         }
@@ -163,8 +189,13 @@ impl PersonalizedBoot {
                 target: RECOVERY_BASESYSTEM_LINK.to_string(),
             });
         }
+        ops
+    }
+
+    fn boot_ops(&self, vgid: &str, with_recovery_basesystem_link: bool) -> Vec<Op> {
+        let mut ops = self.dir_ops(vgid, false, with_recovery_basesystem_link, &[]);
         ops.push(Op::Write {
-            path: format!("{boot_root}/active"),
+            path: format!("{vgid}/boot/active"),
             content: Content::Bytes(self.nsih.as_bytes().to_vec()),
             mode: 0o644,
         });
@@ -670,6 +701,39 @@ fn send_request_inner(
     parse_response(&out.stdout)
 }
 
+fn verify_manifest_identity(
+    ticket: &[u8],
+    kind_label: &str,
+    expected_board: u64,
+    expected_chip: u64,
+    expected_sdom: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = Manifest::parse(ticket)?;
+    let prop_int = |k: &str| manifest.property(k).and_then(image4::Value::int);
+
+    if prop_int("BORD") != Some(expected_board) {
+        refuse!(
+            "{kind_label} BORD ({:?}) does not match target {expected_board:#x}",
+            prop_int("BORD")
+        );
+    }
+    if prop_int("CHIP") != Some(expected_chip) {
+        refuse!(
+            "{kind_label} CHIP ({:?}) does not match target {expected_chip:#x}",
+            prop_int("CHIP")
+        );
+    }
+    if let Some(sdom) = expected_sdom
+        && prop_int("SDOM") != Some(sdom)
+    {
+        refuse!(
+            "{kind_label} SDOM ({:?}) does not match target {sdom:#x}",
+            prop_int("SDOM")
+        );
+    }
+    Ok(manifest)
+}
+
 /// Verify a personalized `ApImg4Ticket` against the target hardware and nonce.
 pub fn verify_ticket(
     ticket: &[u8],
@@ -679,30 +743,14 @@ pub fn verify_ticket(
     expected_ecid: Option<u64>,
     expected_nonce: Option<&[u8]>,
 ) -> Result<(Manifest, u64)> {
-    let manifest = Manifest::parse(ticket)?;
-    let prop_int = |k: &str| manifest.property(k).and_then(image4::Value::int);
-
-    if prop_int("BORD") != Some(expected_board) {
-        refuse!(
-            "personalized ticket BORD ({:?}) does not match target {expected_board:#x}",
-            prop_int("BORD")
-        );
-    }
-    if prop_int("CHIP") != Some(expected_chip) {
-        refuse!(
-            "personalized ticket CHIP ({:?}) does not match target {expected_chip:#x}",
-            prop_int("CHIP")
-        );
-    }
-    if let Some(sdom) = expected_sdom
-        && prop_int("SDOM") != Some(sdom)
-    {
-        refuse!(
-            "personalized ticket SDOM ({:?}) does not match target {sdom:#x}",
-            prop_int("SDOM")
-        );
-    }
-    let Some(ecid) = prop_int("ECID") else {
+    let manifest = verify_manifest_identity(
+        ticket,
+        "personalized ticket",
+        expected_board,
+        expected_chip,
+        expected_sdom,
+    )?;
+    let Some(ecid) = manifest.property("ECID").and_then(image4::Value::int) else {
         refuse!("ticket has no ECID property (expected a personalized ApImg4Ticket, not a global ticket)");
     };
     if let Some(want_ecid) = expected_ecid
@@ -717,6 +765,30 @@ pub fn verify_ticket(
         }
     }
     Ok((manifest, ecid))
+}
+
+/// Verify an Apple-signed Global manifest (`apticket.<class>.im4m`) used for
+/// Permissive Security (`smb0=1`) boots.
+pub fn verify_global_ticket(
+    ticket: &[u8],
+    expected_board: u64,
+    expected_chip: u64,
+    expected_sdom: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = verify_manifest_identity(
+        ticket,
+        "global manifest",
+        expected_board,
+        expected_chip,
+        expected_sdom,
+    )?;
+    if manifest.property("ECID").is_some() {
+        refuse!("expected a global manifest (no ECID) for Permissive Security, got a personalized ticket");
+    }
+    if manifest.property("BNCH").is_some() {
+        refuse!("expected a global manifest (no BNCH) for Permissive Security");
+    }
+    Ok(manifest)
 }
 
 fn clean_boot_rel_path(raw: &str) -> Result<String> {
@@ -971,6 +1043,50 @@ pub fn build_boot_dir(
         raw_count,
         layout,
     })
+}
+
+/// Offline boot-directory materialization using the IPSW's Apple-signed
+/// Global manifest (`apticket.<device_class>.im4m`), required when booting in
+/// Permissive Security (`smb0=1`) with an enrolled custom Stage 1 (`coih`).
+pub fn materialize_global(
+    plan: &firmware::Plan,
+    apticket_override: Option<&[u8]>,
+) -> Result<GlobalBoot> {
+    let expected_board = identity_hex_u64(&plan.identity, "ApBoardID")?;
+    let expected_chip = identity_hex_u64(&plan.identity, "ApChipID")?;
+    let expected_sdom = plan
+        .identity
+        .string_at(&["ApSecurityDomain"])
+        .and_then(|s| parse_u64(s, "ApSecurityDomain").ok());
+
+    let ticket_name = format!("apticket.{}.im4m", plan.release.device_class);
+    let ticket: &[u8] = match apticket_override {
+        Some(bytes) => bytes,
+        None => plan
+            .bundle
+            .iter()
+            .find_map(|item| match item {
+                firmware::Item::File(path, bytes) if path.eq_ignore_ascii_case(&ticket_name) => {
+                    Some(bytes.as_slice())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                crate::Error::Refused(format!(
+                    "Restore bundle does not contain global manifest {ticket_name}"
+                ))
+            })?,
+    };
+
+    let manifest = verify_global_ticket(ticket, expected_board, expected_chip, expected_sdom)?;
+    Ok(GlobalBoot(build_boot_dir(
+        &plan.bootcaches,
+        &plan.identity,
+        &plan.bundle,
+        ticket,
+        &manifest,
+        0,
+    )?))
 }
 
 /// Complete Linux-side personalization: either verify a pre-fetched `apticket`
@@ -1674,6 +1790,98 @@ mod tests {
             untrusted_listener.accept().is_err(),
             "untrusted TLS handshake must never forward a request to the backend"
         );
+    }
+
+    #[test]
+    fn verify_global_ticket_accepts_global_and_refuses_personalized() {
+        let ibot = im4p(b"ibot", b"iboot-payload");
+        let ibot_d = sha384(&ibot);
+        let global = im4m(
+            &[
+                (b"BORD", int(0x46)),
+                (b"CHIP", der_u64(0x6031)),
+                (b"SDOM", int(1)),
+                (b"augs", int(1)),
+            ],
+            &[(b"ibot", ibot_d)],
+        );
+        verify_global_ticket(&global, 0x46, 0x6031, Some(1)).unwrap();
+
+        let with_ecid = im4m(
+            &[
+                (b"BORD", int(0x46)),
+                (b"CHIP", der_u64(0x6031)),
+                (b"SDOM", int(1)),
+                (b"ECID", der_u64(0x0011_2233_4455_6677)),
+            ],
+            &[(b"ibot", ibot_d)],
+        );
+        let err = verify_global_ticket(&with_ecid, 0x46, 0x6031, Some(1)).unwrap_err();
+        assert!(err.to_string().contains("no ECID"), "got: {err}");
+
+        let with_bnch = im4m(
+            &[
+                (b"BORD", int(0x46)),
+                (b"CHIP", der_u64(0x6031)),
+                (b"SDOM", int(1)),
+                (b"BNCH", octets(&[0x11; 32])),
+            ],
+            &[(b"ibot", ibot_d)],
+        );
+        let err = verify_global_ticket(&with_bnch, 0x46, 0x6031, Some(1)).unwrap_err();
+        assert!(err.to_string().contains("no BNCH"), "got: {err}");
+    }
+
+    #[test]
+    fn materialize_global_extracts_bundle_ticket_offline_and_stitches_boot_dir() {
+        let ibot = im4p(b"ibot", b"iboot-payload");
+        let dcpf = im4p(b"dcpf", b"dcp-payload");
+        let ibot_d = sha384(&ibot);
+        let dcp2_d = Im4p::parse(&dcpf).unwrap().digest_as(*b"dcp2");
+        let id = sample_identity(ibot_d, dcp2_d);
+        let global_ticket = im4m(
+            &[
+                (b"BORD", int(0x28)),
+                (b"CHIP", der_u64(0x8112)),
+                (b"SDOM", int(1)),
+                (b"augs", int(1)),
+            ],
+            &[(b"ibot", ibot_d), (b"dcp2", dcp2_d)],
+        );
+        let want_nsih = hex_upper(&sha384(&global_ticket));
+
+        let plan = firmware::Plan {
+            release: firmware::Release {
+                version: "27.2".into(),
+                build: "26B123".into(),
+                device_class: "j413ap".into(),
+                board: "0x28".into(),
+                chip: "0x8112".into(),
+            },
+            identity: id,
+            bootcaches: sample_bootcaches(),
+            restore_path: "Restore".into(),
+            ticket: global_ticket.clone(),
+            nsih: want_nsih.clone(),
+            bundle: vec![
+                firmware::Item::File("Firmware/all_flash/iBoot.j413.RELEASE.im4p".into(), ibot),
+                firmware::Item::File("Firmware/dcp/ipad14dcp.im4p".into(), dcpf),
+                firmware::Item::File("APTicket.J413AP.im4m".into(), global_ticket.clone()),
+            ],
+            system: Vec::new(),
+            basesystem: None,
+        };
+
+        let pb = materialize_global(&plan, None).unwrap();
+        assert_eq!(pb.nsih, want_nsih);
+        assert_eq!(pb.ecid, 0);
+        assert_eq!(pb.stitched_count, 2);
+        let apt_file = pb
+            .files
+            .iter()
+            .find(|(p, _)| p == "System/Library/Caches/apticket.der")
+            .unwrap();
+        assert_eq!(apt_file.1, global_ticket);
     }
 
     #[test]

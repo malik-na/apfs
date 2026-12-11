@@ -98,8 +98,39 @@ pub fn owner_candidates(preboot: &Path, group: &[u8; 16]) -> Result<Vec<[u8; 16]
     Ok(uuids_in(&bytes))
 }
 
+/// Admin user UUIDs macOS lists in `<group>/var/db/AdminUserRecoveryInfo.plist`,
+/// parsed from each entry's `GeneratedUID`.
+fn admin_candidates(preboot: &Path, group: &[u8; 16]) -> Vec<[u8; 16]> {
+    let file = preboot
+        .join(uuid_text(group))
+        .join("var/db/AdminUserRecoveryInfo.plist");
+    let Ok(bytes) = std::fs::read(&file) else {
+        return Vec::new();
+    };
+    let Ok(value) = crate::plist::parse_any(&bytes) else {
+        return Vec::new();
+    };
+    let Some(entries) = value.as_dict() else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (_, record) in entries {
+        if let Some(u) = record
+            .get("GeneratedUID")
+            .and_then(|g| g.as_str())
+            .and_then(parse_uuid)
+            && seen.insert(u)
+        {
+            out.push(u);
+        }
+    }
+    out
+}
+
 /// The owner `policy` and `owner-sync` act for: `explicit` when given, else
-/// the only user macOS lists in CryptoUserInfo.
+/// the only user macOS lists in CryptoUserInfo, or the unique admin user
+/// from AdminUserRecoveryInfo when multiple crypto users exist.
 pub fn choose_owner(
     preboot: &Path,
     group: &[u8; 16],
@@ -108,13 +139,25 @@ pub fn choose_owner(
     if let Some(u) = explicit {
         return Ok(u);
     }
-    match owner_candidates(preboot, group)?.as_slice() {
-        [one] => Ok(*one),
-        many => refuse!(
-            "macOS lists {} users; name the owner with --owner",
-            many.len()
-        ),
+    let candidates = owner_candidates(preboot, group)?;
+    if let [one] = candidates.as_slice() {
+        return Ok(*one);
     }
+    if candidates.len() > 1 {
+        let admins = admin_candidates(preboot, group);
+        let filtered: Vec<[u8; 16]> = candidates
+            .iter()
+            .copied()
+            .filter(|u| admins.contains(u))
+            .collect();
+        if let [only_admin] = filtered.as_slice() {
+            return Ok(*only_admin);
+        }
+    }
+    refuse!(
+        "macOS lists {} users; name the owner with --owner",
+        candidates.len()
+    )
 }
 
 /// The user lists bputil reads from a group's Preboot `var/db` in a 1TR to
@@ -666,5 +709,55 @@ mod tests {
         assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX])).is_ok());
         assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX + 1])).is_err());
         assert!(extract_password_line(SecretBytes(b"\nsecret".to_vec())).is_err());
+    }
+
+    #[test]
+    fn choose_owner_picks_unique_admin_among_multiple_crypto_users() {
+        let group = parse_uuid("C4A6466E-F6F3-4323-9138-1542C060A912").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-stub-owner-pick-{}",
+            std::process::id()
+        ));
+        let db = root.join(uuid_text(&group)).join("var/db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("CryptoUserInfo.plist"),
+            super::test_owner_plist("CryptoUserInfo.plist", &[OLD, OWNER]),
+        )
+        .unwrap();
+        std::fs::write(
+            db.join("AdminUserRecoveryInfo.plist"),
+            super::test_owner_plist("AdminUserRecoveryInfo.plist", &[OWNER]),
+        )
+        .unwrap();
+        assert_eq!(
+            choose_owner(&root, &group, None).unwrap(),
+            parse_uuid(OWNER).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn choose_owner_still_refuses_when_multiple_admins_exist() {
+        let group = parse_uuid("C4A6466E-F6F3-4323-9138-1542C060A912").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-stub-owner-multi-{}",
+            std::process::id()
+        ));
+        let db = root.join(uuid_text(&group)).join("var/db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("CryptoUserInfo.plist"),
+            super::test_owner_plist("CryptoUserInfo.plist", &[OLD, OWNER]),
+        )
+        .unwrap();
+        std::fs::write(
+            db.join("AdminUserRecoveryInfo.plist"),
+            super::test_owner_plist("AdminUserRecoveryInfo.plist", &[OLD, OWNER]),
+        )
+        .unwrap();
+        let e = choose_owner(&root, &group, None).unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

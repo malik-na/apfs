@@ -1033,6 +1033,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             require_system_firmware: true,
             check_kernel_os_firmware: false,
             strict_gates: true,
+            skip_basesystem: false,
         },
     )?;
 
@@ -4570,6 +4571,7 @@ mod tests {
                 require_system_firmware: true,
                 check_kernel_os_firmware: false,
                 strict_gates: true,
+                skip_basesystem: false,
             },
         )
         .err()
@@ -4594,6 +4596,7 @@ mod tests {
                 require_system_firmware: true,
                 check_kernel_os_firmware: false,
                 strict_gates: true,
+                skip_basesystem: false,
             },
         )
         .expect("matching iBoot version must pass");

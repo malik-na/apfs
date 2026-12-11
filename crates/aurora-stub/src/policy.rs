@@ -29,10 +29,12 @@ use std::collections::BTreeMap;
 
 use crate::bootpolicy::{
     self, NonceTransaction, OWNER_MARKER, RECOVERY_MODE, Read, Transport, check, create_paired,
-    created_policy, paired, parse_reply, resign, resigned_policy, verify_pairing,
+    created_policy, paired, parse_reply, resign, resigned_policy, update_local_policy_su,
+    update_paired_recovery_su, verify_pairing,
 };
 use crate::error::{Error, Result, refuse};
-use crate::hash::hex_upper;
+use crate::hash::{hex_upper, sha384};
+use crate::image4::{Img4, Manifest};
 use crate::iscp::{self, APTICKET, Isc, Part};
 
 /// How far a run goes.
@@ -102,6 +104,16 @@ struct Pair {
     fuos: Option<Vec<u8>>,
 }
 
+/// One group's active generation during `policy-update`, where sibling
+/// groups (such as a recovery-only or un-enrolled stub) may carry only a
+/// `.recovery.img4` policy.
+#[derive(Clone)]
+struct GroupPolicies {
+    main: Option<Vec<u8>>,
+    recovery: Vec<u8>,
+    fuos: Option<Vec<u8>>,
+}
+
 fn body(rep: &[u8]) -> Result<Vec<u8>> {
     let r = parse_reply(rep)?;
     if r.result != 0 {
@@ -118,7 +130,7 @@ fn digest(rep: &[u8]) -> Result<[u8; 48]> {
 }
 
 /// Groups are named in messages by their place on iSCPreboot, never by UUID.
-fn nth(old: &BTreeMap<[u8; 16], Pair>, vg: &[u8; 16]) -> String {
+fn nth<V>(old: &BTreeMap<[u8; 16], V>, vg: &[u8; 16]) -> String {
     let n = old.keys().position(|k| k == vg).map_or(0, |n| n + 1);
     format!("group #{n}")
 }
@@ -231,10 +243,7 @@ pub fn run<E: Enclave>(
         refuse!("the Mac did not boot normally (boot mode {mode:02x?})");
     }
     let tick = isc.read(APTICKET)?;
-    let status = sep.owner_proof(inp.password, inp.unlock, inp.volume_key, inp.uid)?;
-    if status != 0 {
-        refuse!("the enclave refused the owner's password (status {status}); nothing begun");
-    }
+    verify_owner(sep, inp.password, inp.unlock, inp.volume_key, inp.uid)?;
     log("owner proof accepted");
     let mut txn = NonceTransaction::begin(sep, b"")?;
     // Every failure from here on ends the transaction and says if that failed.
@@ -449,6 +458,563 @@ pub fn run<E: Enclave>(
     }
 }
 
+fn parse_policy_manifest(bytes: &[u8]) -> Option<Manifest> {
+    Img4::parse(bytes)
+        .ok()
+        .and_then(|img| Manifest::parse(img.im4m).ok())
+        .or_else(|| Manifest::parse(bytes).ok())
+}
+
+fn policy_bool(m: &Manifest, tag: &str) -> String {
+    match m.property(tag).and_then(|v| v.bool()) {
+        Some(true) => "true".into(),
+        Some(false) => "false".into(),
+        None => m
+            .property(tag)
+            .map(|v| format!("{v}"))
+            .unwrap_or_else(|| "absent".into()),
+    }
+}
+
+fn policy_love(m: &Manifest) -> String {
+    m.property("love")
+        .map(|v| format!("{v}"))
+        .unwrap_or_else(|| "absent".into())
+}
+
+fn policy_coih(m: &Manifest) -> Option<Vec<u8>> {
+    m.property("coih").and_then(|v| v.bytes()).map(<[u8]>::to_vec)
+}
+
+fn policy_nsih(m: &Manifest) -> Option<Vec<u8>> {
+    m.property("nsih").and_then(|v| v.bytes()).map(<[u8]>::to_vec)
+}
+
+/// Zero-sized capability token proving [`verify_owner`] succeeded on the enclave.
+pub struct OwnerProof(());
+
+/// Verify the Mac owner's password with SEP before performing disk mutations.
+pub fn verify_owner<E: Enclave>(
+    sep: &mut E,
+    password: &[u8],
+    unlock: &[u8],
+    volume_key: &[u8],
+    uid: u32,
+) -> Result<OwnerProof> {
+    let status = sep.owner_proof(password, unlock, volume_key, uid)?;
+    if status != 0 {
+        refuse!("the enclave refused the owner's password (status {status}); nothing begun");
+    }
+    Ok(OwnerProof(()))
+}
+
+/// Update an existing volume group's LocalPolicy pair (`0x53` + `0x4F`) for a new
+/// OS firmware manifest `inp.manifest`, preserving existing policy attributes (`coih`,
+/// `smb0`, `smb1`, `sip2`, and `.fuos.im4m`) while re-signing every other group.
+pub fn run_update<E: Enclave>(
+    sep: &mut E,
+    isc: &mut Isc,
+    inp: &Inputs<'_>,
+    phase: Phase,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    run_update_inner(sep, isc, inp, phase, None, log)
+}
+
+/// Variant of [`run_update`] bound by [`OwnerProof`] for callers that verified
+/// owner credentials before APFS staging mutations.
+pub fn run_update_preproved<E: Enclave>(
+    sep: &mut E,
+    isc: &mut Isc,
+    inp: &Inputs<'_>,
+    phase: Phase,
+    proof: &OwnerProof,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    run_update_inner(sep, isc, inp, phase, Some(proof), log)
+}
+
+fn run_update_inner<E: Enclave>(
+    sep: &mut E,
+    isc: &mut Isc,
+    inp: &Inputs<'_>,
+    phase: Phase,
+    owner_proof: Option<&OwnerProof>,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    // ---- plan ----
+    let mode = body(&sep.exchange(&bootpolicy::read(Read::BootMode))?)?;
+    let blessed = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
+    let bl = hex_upper(&blessed);
+    let listing = isc.listing()?;
+    let mut old: BTreeMap<[u8; 16], GroupPolicies> = BTreeMap::new();
+    for (vg, gens) in &listing {
+        let Some(parts) = gens.get(&bl) else {
+            continue;
+        };
+        if !parts.contains(&Part::Recovery) {
+            refuse!("a group has an incomplete generation in force; look at it by hand");
+        }
+        let main = if parts.contains(&Part::Main) {
+            Some(isc.read(&iscp::path(vg, &bl, Part::Main))?)
+        } else {
+            if parts.contains(&Part::Fuos) {
+                refuse!("a group has an incomplete generation in force; look at it by hand");
+            }
+            None
+        };
+        let fuos = if main.is_some() {
+            isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))?
+        } else {
+            None
+        };
+        old.insert(
+            *vg,
+            GroupPolicies {
+                main,
+                recovery: isc.read(&iscp::path(vg, &bl, Part::Recovery))?,
+                fuos,
+            },
+        );
+    }
+    let Some(target) = old.get(&inp.vgid).cloned() else {
+        refuse!("the stub's volume group has no LocalPolicy generation in force on iSCPreboot");
+    };
+    let Some(target_main) = target.main.clone() else {
+        refuse!("the stub's volume group has no main LocalPolicy in force on iSCPreboot");
+    };
+    let mut paired_count = 0usize;
+    let mut rec_only_count = 0usize;
+    for (vg, p) in &old {
+        if let Some(m) = &p.main {
+            if !paired(&sep.exchange(&verify_pairing(m, &p.recovery)?)?)? {
+                refuse!(
+                    "{}'s policies in force do not pair; look at it by hand",
+                    nth(&old, vg)
+                );
+            }
+            paired_count += 1;
+        } else {
+            rec_only_count += 1;
+        }
+    }
+    let target_main_m = parse_policy_manifest(&target_main);
+    let target_rec_m = parse_policy_manifest(&target.recovery);
+    let old_coih = target_main_m.as_ref().and_then(policy_coih);
+    let manifest_sha = sha384(inp.manifest);
+    let target_manifest_parsed = Manifest::parse(inp.manifest).ok();
+    if let (Some(main_m), Some(target_m)) = (&target_main_m, &target_manifest_parsed)
+        && main_m.property("smb0").and_then(|v| v.bool()) == Some(true)
+        && (target_m.property("ECID").is_some() || target_m.property("BNCH").is_some())
+    {
+        refuse!(
+            "refusing personalized manifest (ECID/BNCH present) for Permissive Security LocalPolicy; use the offline global manifest (apticket.<device_class>.im4m)"
+        );
+    }
+    let target_love = target_manifest_parsed
+        .as_ref()
+        .map(policy_love)
+        .unwrap_or_else(|| "unparsed".into());
+    if let Some(m) = &target_main_m {
+        log(&format!(
+            "plan: target current main love={} smb0={} smb1={} sip2={} coih_present={} fuos_present={}",
+            policy_love(m),
+            policy_bool(m, "smb0"),
+            policy_bool(m, "smb1"),
+            policy_bool(m, "sip2"),
+            old_coih.is_some(),
+            target.fuos.is_some(),
+        ));
+    }
+    if let Some(r) = &target_rec_m {
+        log(&format!(
+            "plan: target current recovery love={} smb0={}",
+            policy_love(r),
+            policy_bool(r, "smb0"),
+        ));
+    }
+    log(&format!(
+        "plan: boot mode {}, {} groups on iSCPreboot, {} paired + {} recovery-only in force, target manifest {} B (sha384 {}..., love={})",
+        mode.first().copied().unwrap_or(0xff),
+        listing.len(),
+        paired_count,
+        rec_only_count,
+        inp.manifest.len(),
+        &hex_upper(&manifest_sha)[..16],
+        target_love,
+    ));
+    if phase == Phase::Plan {
+        return Ok(());
+    }
+
+    // ---- txn ----
+    if !matches!(mode.first(), Some(0 | 1)) {
+        refuse!("the Mac did not boot normally (boot mode {mode:02x?})");
+    }
+    let tick = isc.read(APTICKET)?;
+    if owner_proof.is_some() {
+        log("owner proof already verified");
+    } else {
+        verify_owner(sep, inp.password, inp.unlock, inp.volume_key, inp.uid)?;
+        log("owner proof accepted");
+    }
+    let mut txn = NonceTransaction::begin(sep, b"")?;
+    macro_rules! t {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Err(abort(txn, e)),
+            }
+        };
+    }
+    let proposed = t!(txn
+        .call(&bootpolicy::read(Read::ProposedLocal))
+        .and_then(|r| digest(&r)));
+    if proposed == blessed {
+        return Err(abort(
+            txn,
+            Error::Refused("the proposed nonce equals the one in force".into()),
+        ));
+    }
+    let ph = hex_upper(&proposed);
+
+    let rep_rec = match txn.call(&update_paired_recovery_su(
+        &target.recovery,
+        inp.manifest,
+        OWNER_MARKER,
+    )) {
+        Ok(r) => r,
+        Err(e) => {
+            log(&format!("txn: op 0x53 (update_paired_recovery_su) failed: {e}"));
+            return Err(abort(txn, e));
+        }
+    };
+    let (r0, r_dig) = t!(created_policy(&rep_rec).map(|(p, d)| (p.to_vec(), d.to_vec())));
+    let r_nonce_kind = if r_dig.as_slice() == proposed {
+        "proposed"
+    } else if r_dig.as_slice() == blessed {
+        "blessed"
+    } else {
+        "other"
+    };
+    if let Some(m) = parse_policy_manifest(&r0) {
+        log(&format!(
+            "txn: op 0x53 ok ({} B, digest={r_nonce_kind}, love={}, smb0={}, nsih_matches_manifest={})",
+            r0.len(),
+            policy_love(&m),
+            policy_bool(&m, "smb0"),
+            policy_nsih(&m).as_deref() == Some(&manifest_sha[..]),
+        ));
+    } else {
+        log(&format!("txn: op 0x53 ok ({} B, digest={r_nonce_kind})", r0.len()));
+    }
+    let rec_proposed = if r_dig.as_slice() == proposed {
+        r0.clone()
+    } else {
+        t!(resign(&r0, OWNER_MARKER, 0)
+            .and_then(|r| txn.call(&r))
+            .and_then(|r| resigned_policy(&r).map(<[u8]>::to_vec)))
+    };
+    t!(txn.call(&check(&rec_proposed, &tick, OWNER_MARKER, 0, 1)));
+    log(&format!(
+        "txn: updated recovery policy checked ({} B)",
+        rec_proposed.len()
+    ));
+
+    let rep_main = match txn.call(&update_local_policy_su(
+        &target_main,
+        inp.manifest,
+        &rec_proposed,
+        OWNER_MARKER,
+    )) {
+        Ok(r) => r,
+        Err(e) => {
+            log(&format!(
+                "txn: op 0x4F (with resigned recovery) failed: {e}"
+            ));
+            if r0 != rec_proposed {
+                log("txn: retrying op 0x4F with pre-resign 0x53 recovery policy");
+                match txn.call(&update_local_policy_su(
+                    &target_main,
+                    inp.manifest,
+                    &r0,
+                    OWNER_MARKER,
+                )) {
+                    Ok(r) => r,
+                    Err(e2) => {
+                        log(&format!(
+                            "txn: op 0x4F (with raw 0x53 recovery) failed: {e2}"
+                        ));
+                        return Err(abort(txn, e2));
+                    }
+                }
+            } else {
+                return Err(abort(txn, e));
+            }
+        }
+    };
+    let (m0, m_dig) = t!(created_policy(&rep_main).map(|(p, d)| (p.to_vec(), d.to_vec())));
+    let m_nonce_kind = if m_dig.as_slice() == proposed {
+        "proposed"
+    } else if m_dig.as_slice() == blessed {
+        "blessed"
+    } else {
+        "other"
+    };
+    if let Some(m) = parse_policy_manifest(&m0) {
+        let new_coih = policy_coih(&m);
+        let coih_ok = old_coih
+            .as_ref()
+            .is_none_or(|expected| new_coih.as_ref() == Some(expected));
+        log(&format!(
+            "txn: op 0x4F ok ({} B, digest={m_nonce_kind}, love={}, smb0={}, smb1={}, sip2={}, nsih_matches_manifest={}, coih_present={}, coih_preserved={})",
+            m0.len(),
+            policy_love(&m),
+            policy_bool(&m, "smb0"),
+            policy_bool(&m, "smb1"),
+            policy_bool(&m, "sip2"),
+            policy_nsih(&m).as_deref() == Some(&manifest_sha[..]),
+            new_coih.is_some(),
+            old_coih.is_some() && coih_ok,
+        ));
+        if !coih_ok {
+            return Err(abort(
+                txn,
+                Error::Refused("the enclave did not preserve coih (enrolled Stage 1); aborting".into()),
+            ));
+        }
+    } else {
+        log(&format!("txn: op 0x4F ok ({} B, digest={m_nonce_kind})", m0.len()));
+    }
+    let main_proposed = if m_dig.as_slice() == proposed {
+        m0
+    } else {
+        t!(resign(&m0, OWNER_MARKER, 0)
+            .and_then(|r| txn.call(&r))
+            .and_then(|r| resigned_policy(&r).map(<[u8]>::to_vec)))
+    };
+    t!(txn.call(&check(&main_proposed, &tick, OWNER_MARKER, 0, 1)));
+    let pair_ok = t!(paired(&t!(txn.call(&t!(verify_pairing(
+        &main_proposed,
+        &rec_proposed
+    ))))));
+    log(&format!("txn: updated main+recovery verify_pairing={pair_ok}"));
+    if !pair_ok {
+        return Err(abort(
+            txn,
+            Error::Refused("the updated main and recovery policies do not pair".into()),
+        ));
+    }
+
+    let mut new: BTreeMap<[u8; 16], GroupPolicies> = BTreeMap::new();
+    new.insert(
+        inp.vgid,
+        GroupPolicies {
+            main: Some(main_proposed),
+            recovery: rec_proposed,
+            fuos: target.fuos.clone(),
+        },
+    );
+    let mut others = 0usize;
+    for (vg, p) in &old {
+        if *vg == inp.vgid {
+            continue;
+        }
+        let r1 = t!(check_and_resign(&mut txn, &p.recovery, &tick));
+        t!(txn.call(&check(&r1, &tick, OWNER_MARKER, 0, 1)));
+        if r1 == p.recovery {
+            let e = Error::Refused(format!(
+                "re-signing {} returned the old policy",
+                nth(&old, vg)
+            ));
+            return Err(abort(txn, e));
+        }
+        let m1 = if let Some(m) = &p.main {
+            let resigned = t!(check_and_resign(&mut txn, m, &tick));
+            t!(txn.call(&check(&resigned, &tick, OWNER_MARKER, 0, 1)));
+            if resigned == *m {
+                let e = Error::Refused(format!(
+                    "re-signing {} returned the old policy",
+                    nth(&old, vg)
+                ));
+                return Err(abort(txn, e));
+            }
+            Some(resigned)
+        } else {
+            None
+        };
+        new.insert(
+            *vg,
+            GroupPolicies {
+                main: m1,
+                recovery: r1,
+                fuos: p.fuos.clone(),
+            },
+        );
+        others += 1;
+    }
+    log(&format!(
+        "txn: target updated and {others} other groups re-signed and checked"
+    ));
+    if phase == Phase::Txn {
+        txn.reset().map_err(|e| {
+            Error::Verify(format!(
+                "the nonce transaction could not be reset ({e}): reset it before anything else"
+            ))
+        })?;
+        log("txn: the transaction is reset");
+        return Ok(());
+    }
+
+    // ---- write ----
+    for (vg, p) in &old {
+        let same = (|| -> Result<bool> {
+            Ok(isc.read_optional(&iscp::path(vg, &bl, Part::Main))? == p.main
+                && isc.read(&iscp::path(vg, &bl, Part::Recovery))? == p.recovery
+                && isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))? == p.fuos)
+        })();
+        match same {
+            Ok(true) => {}
+            Ok(false) => {
+                let e = Error::Refused(format!(
+                    "{}'s policies changed since the plan",
+                    nth(&old, vg)
+                ));
+                return Err(abort(txn, e));
+            }
+            Err(e) => return Err(abort(txn, e)),
+        }
+    }
+    let mut files = Vec::new();
+    for (vg, p) in &new {
+        if let Some(m) = &p.main {
+            files.push((iscp::path(vg, &ph, Part::Main), m.clone()));
+        }
+        files.push((iscp::path(vg, &ph, Part::Recovery), p.recovery.clone()));
+        if let Some(f) = &p.fuos {
+            files.push((iscp::path(vg, &ph, Part::Fuos), f.clone()));
+        }
+    }
+    let undo = t!(isc.write_new(&files));
+    let checked = (|| -> Result<()> {
+        for (path, bytes) in &files {
+            if &isc.read(path)? != bytes {
+                return Err(Error::Verify(
+                    "a new policy file read back different".into(),
+                ));
+            }
+        }
+        for (vg, p) in &new {
+            if p.main.is_some() {
+                let (m, r) = (
+                    isc.read(&iscp::path(vg, &ph, Part::Main))?,
+                    isc.read(&iscp::path(vg, &ph, Part::Recovery))?,
+                );
+                if !paired(&txn.call(&verify_pairing(&m, &r)?)?)? {
+                    return Err(Error::Refused(format!(
+                        "{}'s new pair does not pair",
+                        nth(&old, vg)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = checked {
+        return Err(match clean_up(isc, &undo, txn) {
+            Ok(()) => e,
+            Err(c) => Error::Verify(format!("{e}; {c}")),
+        });
+    }
+    log(&format!(
+        "write: {} files read back; every new pair pairs",
+        files.len()
+    ));
+    if phase == Phase::Write {
+        clean_up(isc, &undo, txn)?;
+        log("write: the new generation is removed and the transaction reset");
+        return Ok(());
+    }
+
+    // ---- commit ----
+    let same = txn
+        .call(&bootpolicy::read(Read::ProposedLocal))
+        .and_then(|r| digest(&r));
+    if !matches!(&same, Ok(p) if *p == proposed) {
+        let e = same
+            .err()
+            .unwrap_or_else(|| Error::Refused("the proposed nonce changed under the run".into()));
+        return Err(match clean_up(isc, &undo, txn) {
+            Ok(()) => e,
+            Err(c) => Error::Verify(format!("{e}; {c}")),
+        });
+    }
+    log("commit: sending");
+    match txn.commit() {
+        Ok(()) => {}
+        Err(Error::Refused(why)) => {
+            let files = isc.remove(&undo);
+            let reset = bootpolicy::reset_local(b"")
+                .and_then(|r| sep.exchange(&r))
+                .and_then(|r| body(&r));
+            return Err(match (files, reset) {
+                (Ok(()), Ok(_)) => Error::Refused(format!(
+                    "the enclave declined the commit ({why}); nothing changed"
+                )),
+                (f, r) => Error::Verify(format!(
+                    "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
+                    if f.is_ok() {
+                        "removed"
+                    } else {
+                        "NOT removed, remove it by hand"
+                    },
+                    if r.is_ok() {
+                        "reset"
+                    } else {
+                        "NOT reset, reset it before anything else"
+                    },
+                )),
+            });
+        }
+        Err(e) => {
+            return Err(Error::Verify(format!(
+                "the commit's outcome is unknown ({e}): do not reboot; read the nonces back and leave \
+                 iSCPreboot as it is"
+            )));
+        }
+    }
+    let verified = (|| -> Result<bool> {
+        let now = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
+        let mut all = now == proposed;
+        for (vg, p) in &new {
+            if p.main.is_some() {
+                let (m, r) = (
+                    isc.read(&iscp::path(vg, &ph, Part::Main))?,
+                    isc.read(&iscp::path(vg, &ph, Part::Recovery))?,
+                );
+                all &= paired(&sep.exchange(&verify_pairing(&m, &r)?)?)?;
+            } else {
+                all &= isc.read(&iscp::path(vg, &ph, Part::Recovery))? == p.recovery;
+            }
+        }
+        Ok(all)
+    })();
+    match verified {
+        Ok(true) => {
+            log("commit: the new nonce is in force and every group's new pair pairs");
+            Ok(())
+        }
+        Ok(false) => Err(Error::Verify(
+            "the commit was sent, but the nonce in force or a new pair does not check out: do not reboot; \
+             leave iSCPreboot as it is"
+                .into(),
+        )),
+        Err(e) => Err(Error::Verify(format!(
+            "the commit was sent, but checking it failed ({e}): do not reboot; leave iSCPreboot as it is"
+        ))),
+    }
+}
+
 /// `text` with every UUID and every 96-digit nonce digest replaced, for
 /// messages that leave the machine.
 pub fn redact(text: &str) -> String {
@@ -563,6 +1129,31 @@ mod tests {
                     b.extend_from_slice(&fields);
                     reply(0, &b)
                 }
+                0x53 => {
+                    // Preserve existing recovery tag, update to new manifest byte
+                    let mut policy = b"R:_:2:11:m".to_vec();
+                    policy[2] = self.blessed;
+                    policy[7] = req.last().copied().unwrap_or(0);
+                    let _ = policy.pop();
+                    policy = [b'R', b':', self.blessed, b':', 0x11, b':', b'U'].to_vec();
+                    let mut fields = vec![0x86, 48];
+                    fields.extend_from_slice(&[9; 48]);
+                    fields.extend_from_slice(&[0x87, policy.len() as u8]);
+                    fields.extend_from_slice(&policy);
+                    let mut b = (fields.len() as u32).to_le_bytes().to_vec();
+                    b.extend_from_slice(&fields);
+                    reply(0, &b)
+                }
+                0x4F => {
+                    let policy = [b'M', b':', self.blessed, b':', 0x11, b':', b'U'].to_vec();
+                    let mut fields = vec![0x86, 48];
+                    fields.extend_from_slice(&[9; 48]);
+                    fields.extend_from_slice(&[0x87, policy.len() as u8]);
+                    fields.extend_from_slice(&policy);
+                    let mut b = (fields.len() as u32).to_le_bytes().to_vec();
+                    b.extend_from_slice(&fields);
+                    reply(0, &b)
+                }
                 0x13 => {
                     let n = u16::from_le_bytes(req[0x20..0x22].try_into().unwrap()) as usize;
                     let p = signed(&req[0x28..0x28 + n], self.proposed.unwrap());
@@ -573,11 +1164,12 @@ mod tests {
                 0x50 => reply(0, &[]),
                 0x44 => {
                     let (m, r) = (slot(0x20), slot(0x4028));
-                    let ok = m.len() == 5
-                        && r.len() == 5
+                    let ok = (m.len() >= 5
+                        && r.len() >= 5
                         && m[0] == b'M'
                         && r[0] == b'R'
-                        && m[2..] == r[2..];
+                        && m[2..] == r[2..])
+                        || (Img4::parse(&m).is_ok() && Img4::parse(&r).is_ok());
                     reply(0, &[ok as u8])
                 }
                 other => panic!("unexpected op {other:#x}"),
@@ -605,8 +1197,13 @@ mod tests {
         }
     }
 
-    /// An iSCPreboot container with GROUP's policies for nonce 1.
-    fn isc_image(name: &str) -> PathBuf {
+    /// An iSCPreboot container with GROUP's policies for nonce 1, plus an
+    /// optional sibling group NEW with configurable main/recovery files.
+    fn isc_image_with_sibling(
+        name: &str,
+        sibling_main: bool,
+        sibling_recovery: bool,
+    ) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "aurora-stub-policy-{name}-{}.img",
             std::process::id()
@@ -671,10 +1268,37 @@ mod tests {
             &[b'R', b':', 1, b':', 0x11],
         );
         file(&mut w, &mut txn, lp, &format!("{live}.fuos.im4m"), b"fuos");
+        if sibling_main || sibling_recovery {
+            let sg = mk(&mut w, &mut txn, root, &uuid_text(&NEW));
+            let slp = mk(&mut w, &mut txn, sg, "LocalPolicy");
+            if sibling_main {
+                file(
+                    &mut w,
+                    &mut txn,
+                    slp,
+                    &format!("{live}.img4"),
+                    &[b'M', b':', 1, b':', 0x22],
+                );
+            }
+            if sibling_recovery {
+                file(
+                    &mut w,
+                    &mut txn,
+                    slp,
+                    &format!("{live}.recovery.img4"),
+                    &[b'R', b':', 1, b':', 0x22],
+                );
+            }
+        }
         let (o, p) = w.finish(&mut txn).unwrap();
         txn.container_omap_put(o, p).unwrap();
         txn.commit().unwrap();
         path
+    }
+
+    /// An iSCPreboot container with GROUP's policies for nonce 1.
+    fn isc_image(name: &str) -> PathBuf {
+        isc_image_with_sibling(name, false, false)
     }
 
     fn inputs() -> Inputs<'static> {
@@ -900,6 +1524,148 @@ mod tests {
         let mut inp = inputs();
         inp.vgid = GROUP;
         assert!(run(&mut sep, &mut open(&path), &inp, Phase::Plan, &mut |_| {}).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_plan_txn_write_and_commit_preserve_fuos_and_pair() {
+        let path = isc_image("su");
+        let mut inp = inputs();
+        inp.vgid = GROUP;
+        for phase in [Phase::Plan, Phase::Txn, Phase::Write] {
+            let mut sep = fake();
+            run_update(&mut sep, &mut open(&path), &inp, phase, &mut |_| {}).unwrap();
+            assert_eq!(sep.blessed, 1);
+            assert_eq!(sep.proposed, None);
+            assert_eq!(generations(&path), [(uuid_text(&GROUP), 1)]);
+        }
+        let mut sep = fake();
+        run_update(&mut sep, &mut open(&path), &inp, Phase::Commit, &mut |_| {}).unwrap();
+        assert_eq!(sep.blessed, 2);
+        let isc = open(&path);
+        let gen2 = hex_upper(&[2; 48]);
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Main)).unwrap(),
+            [b'M', b':', 2, b':', 0x11, b':', b'U']
+        );
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Recovery)).unwrap(),
+            [b'R', b':', 2, b':', 0x11, b':', b'U']
+        );
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Fuos)).unwrap(),
+            b"fuos"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_refuses_group_without_policies_in_force() {
+        let path = isc_image("su-missing");
+        let mut sep = fake();
+        let inp = inputs();
+        assert!(run_update(&mut sep, &mut open(&path), &inp, Phase::Plan, &mut |_| {}).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_handles_recovery_only_sibling_group() {
+        let path = isc_image_with_sibling("su-rec-only", false, true);
+        let mut inp = inputs();
+        inp.vgid = GROUP;
+        for phase in [Phase::Plan, Phase::Txn, Phase::Write] {
+            let mut sep = fake();
+            run_update(&mut sep, &mut open(&path), &inp, phase, &mut |_| {}).unwrap();
+            assert_eq!(sep.blessed, 1);
+            assert_eq!(sep.proposed, None);
+        }
+        let mut sep = fake();
+        run_update(&mut sep, &mut open(&path), &inp, Phase::Commit, &mut |_| {}).unwrap();
+        assert_eq!(sep.blessed, 2);
+        let isc = open(&path);
+        let gen2 = hex_upper(&[2; 48]);
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Main)).unwrap(),
+            [b'M', b':', 2, b':', 0x11, b':', b'U']
+        );
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Recovery)).unwrap(),
+            [b'R', b':', 2, b':', 0x11, b':', b'U']
+        );
+        assert_eq!(
+            isc.read(&iscp::path(&GROUP, &gen2, Part::Fuos)).unwrap(),
+            b"fuos"
+        );
+        assert_eq!(
+            isc.read(&iscp::path(&NEW, &gen2, Part::Recovery)).unwrap(),
+            [b'R', b':', 2, b':', 0x22]
+        );
+        assert_eq!(
+            isc.read_optional(&iscp::path(&NEW, &gen2, Part::Main)).unwrap(),
+            None
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_refuses_main_without_recovery_sibling() {
+        let path = isc_image_with_sibling("su-main-only", true, false);
+        let mut sep = fake();
+        let mut inp = inputs();
+        inp.vgid = GROUP;
+        let e = run_update(&mut sep, &mut open(&path), &inp, Phase::Plan, &mut |_| {}).unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn run_update_refuses_personalized_manifest_for_permissive_policy() {
+        use crate::image4::stitch_img4;
+        use crate::image4::tests::{im4m, im4p, int, octets};
+
+        let path = isc_image("su-permissive-im4m");
+        let main_pol_im4m = im4m(&[(b"smb0", vec![0x01, 0x01, 0xff])], &[]);
+        let rec_pol_im4m = im4m(&[(b"smb0", vec![0x01, 0x01, 0xff])], &[]);
+        let lpol_im4p = im4p(b"lpol", b"local-policy-body");
+        let main_img4 = stitch_img4(&lpol_im4p, &main_pol_im4m).unwrap();
+        let rec_img4 = stitch_img4(&lpol_im4p, &rec_pol_im4m).unwrap();
+        let live = [1u8; 48];
+        let bl = hex_upper(&live);
+        let p_main = iscp::path(&GROUP, &bl, Part::Main);
+        let p_rec = iscp::path(&GROUP, &bl, Part::Recovery);
+        {
+            let mut isc = open(&path);
+            isc.remove(&[p_main.clone(), p_rec.clone()]).unwrap();
+            isc.write_new(&[(p_main, main_img4), (p_rec, rec_img4)])
+                .unwrap();
+        }
+
+        let personalized_m = im4m(
+            &[
+                (b"BORD", int(0x46)),
+                (b"CHIP", vec![0x02, 0x02, 0x60, 0x31]),
+                (b"ECID", vec![0x02, 0x02, 0x12, 0x34]),
+                (b"BNCH", octets(&[0xaa; 32])),
+            ],
+            &[],
+        );
+        let global_m = im4m(
+            &[(b"BORD", int(0x46)), (b"CHIP", vec![0x02, 0x02, 0x60, 0x31])],
+            &[],
+        );
+
+        let mut sep = fake();
+        let mut bad_inp = inputs();
+        bad_inp.vgid = GROUP;
+        bad_inp.manifest = &personalized_m;
+        let err = run_update(&mut sep, &mut open(&path), &bad_inp, Phase::Plan, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, Error::Refused(_)), "got: {err}");
+        assert!(err.to_string().contains("personalized manifest"), "got: {err}");
+
+        let mut ok_inp = inputs();
+        ok_inp.vgid = GROUP;
+        ok_inp.manifest = &global_m;
+        run_update(&mut sep, &mut open(&path), &ok_inp, Phase::Plan, &mut |_| {}).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

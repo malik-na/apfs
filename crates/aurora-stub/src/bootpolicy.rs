@@ -43,8 +43,10 @@ const OP_RESET_LOCAL: u32 = 0x04;
 const OP_RESIGN: u32 = 0x13;
 const OP_POLICY_DIGEST: u32 = 0x3D;
 const OP_VERIFY_PAIRING: u32 = 0x44;
+const OP_UPDATE_LOCAL_POLICY_SU: u32 = 0x4F;
 const OP_CHECK: u32 = 0x50;
 const OP_CREATE_PAIRED: u32 = 0x52;
+const OP_UPDATE_PAIRED_RECOVERY_SU: u32 = 0x53;
 
 /// Queries that change nothing on the Mac. Each request is the header alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +178,54 @@ pub fn create_paired(manifest: &[u8], vgid: &[u8; 16], handle: &[u8], mode: u64)
             (1, manifest),
             (4, vgid),
             (3, &mode),
+            (5, handle),
+        ],
+    )
+}
+
+/// Update an existing paired recovery policy for a software update (`0x53`).
+///
+/// Mirrors `bootpolicy_update_paired_recoveryos_local_policy_for_software_update`:
+/// tags `8` (schema), `9` (existing paired recovery policy), `1` (target OS manifest),
+/// `5` (owner context marker). Reply shares the `(tag 7 policy, tag 6 digest)` format
+/// of [`create_paired`].
+pub fn update_paired_recovery_su(
+    existing_recovery: &[u8],
+    manifest: &[u8],
+    handle: &[u8],
+) -> Vec<u8> {
+    let schema = uint(SCHEMA);
+    fields_request(
+        OP_UPDATE_PAIRED_RECOVERY_SU,
+        &[
+            (8, &schema),
+            (9, existing_recovery),
+            (1, manifest),
+            (5, handle),
+        ],
+    )
+}
+
+/// Update an existing main LocalPolicy for a software update (`0x4F`).
+///
+/// Mirrors `bootpolicy_update_local_policy_for_software_update_ex`:
+/// tags `8` (schema), `9` (existing main policy), `1` (target OS manifest),
+/// `2` (updated paired recovery policy), `5` (owner context marker). Reply shares
+/// the `(tag 7 policy, tag 6 digest)` format of [`create_paired`].
+pub fn update_local_policy_su(
+    existing_main: &[u8],
+    manifest: &[u8],
+    recovery_policy: &[u8],
+    handle: &[u8],
+) -> Vec<u8> {
+    let schema = uint(SCHEMA);
+    fields_request(
+        OP_UPDATE_LOCAL_POLICY_SU,
+        &[
+            (8, &schema),
+            (9, existing_main),
+            (1, manifest),
+            (2, recovery_policy),
             (5, handle),
         ],
     )
@@ -510,6 +560,33 @@ mod tests {
     }
 
     #[test]
+    fn update_su_fields() {
+        let ur = update_paired_recovery_su(b"oldrec", b"man", b"h");
+        assert_eq!(op(&ur), 0x53);
+        assert_eq!(
+            fields(&ur),
+            vec![
+                (8, vec![1]),
+                (9, b"oldrec".to_vec()),
+                (1, b"man".to_vec()),
+                (5, b"h".to_vec()),
+            ]
+        );
+        let ul = update_local_policy_su(b"oldmain", b"man", b"newrec", b"h");
+        assert_eq!(op(&ul), 0x4F);
+        assert_eq!(
+            fields(&ul),
+            vec![
+                (8, vec![1]),
+                (9, b"oldmain".to_vec()),
+                (1, b"man".to_vec()),
+                (2, b"newrec".to_vec()),
+                (5, b"h".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
     fn check_fields() {
         let r = check(b"pol", b"man", b"h", 0, 1);
         assert_eq!(op(&r), 0x50);
@@ -640,6 +717,18 @@ mod tests {
         assert_eq!(
             &s[0x4028..0x403A],
             &[&[16, 0][..], OWNER_MARKER].concat()[..]
+        );
+        let ur = update_paired_recovery_su(b"rec", b"man", OWNER_MARKER);
+        assert_eq!(op(&ur), 0x53);
+        assert_eq!(
+            &ur[ur.len() - 18..],
+            &[&[0x85, 16][..], OWNER_MARKER].concat()[..]
+        );
+        let ul = update_local_policy_su(b"main", b"man", b"rec2", OWNER_MARKER);
+        assert_eq!(op(&ul), 0x4F);
+        assert_eq!(
+            &ul[ul.len() - 18..],
+            &[&[0x85, 16][..], OWNER_MARKER].concat()[..]
         );
         // The largest reply, a re-sign's, fits the buffer the kernel wants.
         const { assert!(REPLY_MAX >= 0x4024) };

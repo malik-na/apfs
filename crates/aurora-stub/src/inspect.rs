@@ -214,9 +214,19 @@ fn report(s: &Session) -> Result<()> {
     match &s.isc {
         Some(isc) => {
             println!("LocalPolicy ({}, read only):", isc.display());
-            let Some(p) = boot::policies_opt(isc, &vgid)? else {
-                println!("  none (no {vgid}/LocalPolicy yet; awaiting 1TR)");
-                return Ok(());
+            let p = match boot::policies_opt(isc, &vgid) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    println!("  none (no {vgid}/LocalPolicy yet; awaiting 1TR)");
+                    return Ok(());
+                }
+                Err(crate::Error::Refused(msg))
+                    if msg.contains("multiple LocalPolicy generations") =>
+                {
+                    println!("  unavailable ({msg})");
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             };
             for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
                 let Some((name, m)) = policy else {

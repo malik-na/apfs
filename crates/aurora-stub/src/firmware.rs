@@ -156,10 +156,11 @@ pub(crate) fn configured_restore_path(stub: &Stub) -> Result<String> {
 }
 
 /// The installed Restore bundle: its spelling in Preboot and its release.
-struct Installed {
-    bundle: String,
-    release: Release,
-    ticket: Vec<u8>,
+#[allow(dead_code)]
+pub(crate) struct Installed {
+    pub bundle: String,
+    pub release: Release,
+    pub ticket: Vec<u8>,
 }
 
 /// Before `policy` creates the stub's first LocalPolicy: the stub's macOS
@@ -348,7 +349,7 @@ fn pick_ticket(
     Err(names)
 }
 
-fn installed(stub: &Stub) -> Result<Installed> {
+pub(crate) fn installed(stub: &Stub) -> Result<Installed> {
     let (bundle, release) = installed_bundle(stub)?;
     let ticket = stub.read(
         Role::Preboot,
@@ -367,7 +368,7 @@ fn installed(stub: &Stub) -> Result<Installed> {
 }
 
 /// The installed Restore bundle's spelling in Preboot and its release.
-fn installed_bundle(stub: &Stub) -> Result<(String, Release)> {
+pub(crate) fn installed_bundle(stub: &Stub) -> Result<(String, Release)> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();
     let configured = configured_restore_path(stub)?;
@@ -473,12 +474,27 @@ fn version_slices_gt(a: &[u32], b: &[u32]) -> bool {
     false
 }
 
+pub(crate) fn version_parts_or_zero(v: &str) -> Vec<u32> {
+    parse_version_parts(v)
+        .unwrap_or_else(|| v.split('.').map(|p| p.parse().unwrap_or(0)).collect())
+}
+
 pub(crate) fn version_gt(target: &str, current: &str) -> bool {
-    let a = parse_version_parts(target)
-        .unwrap_or_else(|| target.split('.').map(|p| p.parse().unwrap_or(0)).collect());
-    let b = parse_version_parts(current)
-        .unwrap_or_else(|| current.split('.').map(|p| p.parse().unwrap_or(0)).collect());
+    let a = version_parts_or_zero(target);
+    let b = version_parts_or_zero(current);
     version_slices_gt(&a, &b)
+}
+
+pub(crate) fn version_gt_prefix(target: &str, current: &str) -> bool {
+    let a = version_parts_or_zero(target);
+    let b = version_parts_or_zero(current);
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    false
 }
 
 /// Parse an iBoot/mBoot version string such as `"mBoot-20457.41.3"` or
@@ -545,14 +561,7 @@ pub(crate) fn system_firmware_from_isc(isc: Option<&Path>) -> Result<Option<Stri
 /// The system firmware version (what macOS last installed), from iSCPreboot
 /// or from the running system.
 fn system_firmware(s: &Session) -> Result<Option<String>> {
-    if let Some(v) = system_firmware_from_isc(s.isc.as_deref())? {
-        return Ok(Some(v));
-    }
-    Ok(boot::chosen(&s.stub.vgid_text()).and_then(|c| {
-        c.into_iter()
-            .find(|(k, _)| *k == "system-fw-version")
-            .map(|(_, v)| v)
-    }))
+    system_firmware_from_isc(s.isc.as_deref())
 }
 
 /// Options governing firmware gates when planning an IPSW Restore bundle.
@@ -563,6 +572,7 @@ pub(crate) struct PlanPolicy<'a> {
     pub require_system_firmware: bool,
     pub check_kernel_os_firmware: bool,
     pub strict_gates: bool,
+    pub skip_basesystem: bool,
 }
 
 fn parse_manifest_hex_u64(raw: &str, label: &str) -> Result<u64> {
@@ -922,8 +932,10 @@ pub(crate) fn plan_ipsw(
     let same_build = policy
         .installed
         .is_some_and(|old| release.build == old.build);
-    let basesystem = if same_build {
-        println!("  same build as installed: the paired BaseSystem stays");
+    let basesystem = if same_build || policy.skip_basesystem {
+        if same_build {
+            println!("  same build as installed: the paired BaseSystem stays");
+        }
         None
     } else {
         Some(match basesystem_override {
@@ -989,6 +1001,7 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
             require_system_firmware: true,
             check_kernel_os_firmware: true,
             strict_gates: args.mode == Mode::Stage,
+            skip_basesystem: false,
         },
     )
 }
@@ -1040,7 +1053,7 @@ pub(crate) fn bundle_ops(base_dir: &str, bundle: &[Item]) -> Vec<Op> {
     ops
 }
 
-fn read_tail(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_tail(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let f = std::fs::File::open(file)?;
     let len = f.metadata()?.len();
@@ -1051,7 +1064,7 @@ fn read_tail(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// A UDIF disk image ends in a 512-byte `koly` trailer.
-fn check_udif(tail: &[u8]) -> Result<()> {
+pub(crate) fn check_udif(tail: &[u8]) -> Result<()> {
     if tail.len() < 512 || !tail.starts_with(b"koly") {
         refuse!("the BaseSystem is not a UDIF disk image (no koly trailer)");
     }
@@ -1652,5 +1665,13 @@ mod ticket_board_chip_tests {
         let empty = Manifest::default();
         assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "0X0A", "0X8112").is_err());
         assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "not-hex", "0x8112").is_err());
+    }
+
+    #[test]
+    fn version_gt_prefix_handles_two_component_chosen_versions() {
+        assert!(!version_gt_prefix("27.2.1", "27.2"));
+        assert!(version_gt_prefix("27.2", "14.8.3"));
+        assert!(version_gt_prefix("27.3", "27.2"));
+        assert!(version_gt_prefix("27.2.2", "27.2.1"));
     }
 }
